@@ -214,6 +214,10 @@ export STEAM_COMPAT_INSTALL_PATH="$game_dir"
 export STEAM_COMPAT_LIBRARY_PATHS="$library/steamapps"
 export SteamAppId=$appid SteamGameId=$appid SteamOverlayGameId=$appid
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+# Mesa's default 1 GiB disk cache thrashes on large UE5 titles (DQM4 exceeds 1 GiB),
+# causing repeated shader recompiles and multi-GB disk_cache_put queue backlogs
+# that permanently fragment macOS DefaultMallocZone.
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
 # What the player chose for this game in Protium's window ("macos/steamplay game"), as lines of
 # "export NAME=value", and with them whether a game is told a HiDPI screen's pixels or its points
 # ("macos/steamplay hires"). Wine's Mac driver reads that in every process, and all that run in a
