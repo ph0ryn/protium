@@ -463,4 +463,21 @@ if [ -n "$overlay_lib" ]; then
         log "Steam's overlay library goes into the programs in $WINE_STEAM_OVERLAY_DIR (PROTIUM_OVERLAY=1)"
     fi
 fi
-exec "$WINE_INSTALL/bin/wine" 'c:\windows\system32\steam.exe' "Z:${exe//\//\\}" "$@" >&3 2>&3 3>&- </dev/null
+# Wine's loader sometimes cannot map the game's image after the program that started it
+# mapped its own: "wine: failed to create main module ... status c0000018" (conflicting
+# addresses), and the game ends before its window appears. It is a race of the address space,
+# not of the game: a second start of the same command gets through. So a run that ends within
+# a few seconds with that line in its log is started again, at most twice.
+attempt=0
+while :; do
+    attempt=$((attempt + 1))
+    seen=$(stat -f %z "$logfile" 2>/dev/null || echo 0)
+    began=$(date +%s)
+    "$WINE_INSTALL/bin/wine" 'c:\windows\system32\steam.exe' "Z:${exe//\//\\}" "$@" >&3 2>&3 3>&- </dev/null
+    status=$?
+    [ "$attempt" -ge 3 ] && break
+    [ $(( $(date +%s) - began )) -ge 30 ] && break
+    tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module' || break
+    log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+done
+exit $status
