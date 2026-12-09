@@ -1,0 +1,44 @@
+LOCAL TO THIS PORT, NOT FOR MESA. Written with an AI assistant (Mesa's AGENTS.md asks for the
+trailer below); never sent upstream.
+
+From: Protium
+Subject: [PATCH] kk: Reset Metal 4 command allocators on vkResetCommandPool
+
+mtl_command_allocator_reset() is implemented in the Metal bridge but never
+called anywhere in KosmicKrisp. On normal per-frame vkResetCommandPool()
+calls (without VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT), cached
+MTL4CommandAllocator instances are reused without ever calling [alloc reset],
+preventing Metal from reclaiming their internal command heaps and causing
+tens of thousands of IOGPUMetalPooledResource allocations (~2 GiB of
+IOAccelerator graphics memory) to accumulate over time.
+
+Because Vulkan guarantees no command buffers from the pool are pending when
+vkResetCommandPool() is called, reset all pooled MTL4CommandAllocator
+instances on the non-release path.
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc8..64e86c4 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -12,6 +12,7 @@
+ #include "kk_physical_device.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_command_buffer.h"
+ 
+ #include "vk_common_entrypoints.h"
+ 
+@@ -200,6 +201,11 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+ 
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+       kk_cmd_pool_release_mtl_objects(pool);
++   } else {
++      util_dynarray_foreach(&pool->metal.free_allocators,
++                            mtl_command_allocator *, allocator) {
++         mtl_command_allocator_reset(*allocator);
++      }
+    }
+ 
+    return VK_SUCCESS;
