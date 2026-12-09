@@ -469,15 +469,32 @@ fi
 # not of the game: a second start of the same command gets through. So a run that ends within
 # a few seconds with that line in its log is started again, at most twice.
 attempt=0
+status=0
 while :; do
     attempt=$((attempt + 1))
     seen=$(stat -f %z "$logfile" 2>/dev/null || echo 0)
-    began=$(date +%s)
-    "$WINE_INSTALL/bin/wine" 'c:\windows\system32\steam.exe' "Z:${exe//\//\\}" "$@" >&3 2>&3 3>&- </dev/null
-    status=$?
-    [ "$attempt" -ge 3 ] && break
-    [ $(( $(date +%s) - began )) -ge 30 ] && break
-    tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module' || break
-    log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+    "$WINE_INSTALL/bin/wine" 'c:\windows\system32\steam.exe' "Z:${exe//\//\\}" "$@" >&3 2>&3 3>&- </dev/null &
+    wine_pid=$!
+    # The game's own process is the one that fails: a program that starts the game maps its
+    # image and the loader answers "failed to create main module ... status c0000018" when the
+    # address is taken, and the game ends before its window appears. A start of the same
+    # command gets through, so a run whose log says so within half a minute is started again.
+    failed=
+    for _ in $(seq 1 30); do
+        kill -0 "$wine_pid" 2>/dev/null || break
+        if tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module'; then
+            failed=yes
+            break
+        fi
+        sleep 1
+    done
+    if [ -n "$failed" ] && [ "$attempt" -lt 3 ]; then
+        log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+        kill -TERM "$wine_pid" 2>/dev/null
+        wait "$wine_pid" 2>/dev/null
+        continue
+    fi
+    wait "$wine_pid"; status=$?
+    break
 done
 exit $status
