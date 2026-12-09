@@ -33,10 +33,10 @@ Generated-by: LLM
 
 ---
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 8c2bd5d988e..48195ecbfb0 100644
+index ba0338f41a1..d2fc75e0519 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -868,12 +868,68 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+@@ -878,12 +878,68 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
     return true;
  }
  

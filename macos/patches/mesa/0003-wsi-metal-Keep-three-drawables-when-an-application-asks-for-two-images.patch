@@ -35,10 +35,10 @@ it asked for.
 Generated-by: LLM
 ---
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
-index fe7cafb4999..56600ff875f 100644
+index d6ad41c5db6..42cf21d5bc1 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
-@@ -243,7 +243,16 @@
+@@ -243,7 +243,16 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
        metal_layer.allowsNextDrawableTimeout = YES;
        metal_layer.framebufferOnly = framebuffer_only;
  

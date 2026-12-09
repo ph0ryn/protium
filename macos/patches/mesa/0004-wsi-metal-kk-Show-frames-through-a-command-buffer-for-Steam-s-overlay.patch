@@ -38,10 +38,10 @@ keeps the frames on the usual path with it.
 Generated-by: LLM
 ---
 diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
-index b5d3906cfa4..581505872ce 100644
+index 44912c69726..f2014cdba0f 100644
 --- a/src/kosmickrisp/vulkan/kk_queue.c
 +++ b/src/kosmickrisp/vulkan/kk_queue.c
-@@ -564,6 +564,10 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+@@ -584,6 +584,10 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
        cmd_buffer->submitted = true;
  
        if (cmd_buffer->drawable) {
@@ -92,7 +92,7 @@ index 42cf21d5bc1..f15481d6898 100644
  
  #include "util/macros.h"
  
-@@ -540,17 +543,104 @@ - (void)dealloc
+@@ -540,17 +543,104 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
     }
  }
  

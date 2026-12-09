@@ -185,22 +185,24 @@ if [ ! -d "$MESA_SRC/.git" ]; then
     git clone -q --filter=blob:none --no-checkout "$MESA_REPO" "$MESA_SRC"
 fi
 git -C "$MESA_SRC" cat-file -e "$MESA_COMMIT^{commit}" 2>/dev/null || git -C "$MESA_SRC" fetch -q "$MESA_REPO" "$MESA_COMMIT"
+tree_key() { git -C "$MESA_SRC" diff | shasum | cut -c1-12; }
+# The patches of the build before come off first: they leave the tree dirty, and a checkout to
+# another commit refuses a dirty tree. What is left after that is compared with the commit, so
+# that a change of this port that is in neither the fork nor the patches stops the build.
+if [ -n "$(git -C "$MESA_SRC" status --porcelain --untracked-files=no | head -1)" ]; then
+    for ((i = ${#PATCHES[@]} - 1; i >= 0; i--)); do
+        git -C "$MESA_SRC" apply -R "${PATCHES[i]}" 2>/dev/null || true
+    done
+fi
+dirty=$(git -C "$MESA_SRC" status --porcelain --untracked-files=no | head -5)
+[ -z "$dirty" ] || die "$MESA_SRC differs from the commit it is on by more than the patches in $PATCH_DIR:
+$dirty"
 [ "$(git -C "$MESA_SRC" rev-parse HEAD 2>/dev/null)" = "$MESA_COMMIT" ] \
     || git -C "$MESA_SRC" -c advice.detachedHead=false checkout -q --detach "$MESA_COMMIT"
 # A tree that already is the commit with these patches is left alone, so that ninja compiles
-# nothing again. Otherwise the patches of the build before come off first, and what is left is
-# compared with the commit.
-tree_key() { git -C "$MESA_SRC" diff | shasum | cut -c1-12; }
+# nothing again.
 applied=$MESA_SRC/.git/build-mesa-patches
 if [ "$(cat "$applied" 2>/dev/null)" != "$patch_key $(tree_key)" ]; then
-    if [ -n "$(git -C "$MESA_SRC" status --porcelain --untracked-files=no | head -1)" ]; then
-        for ((i = ${#PATCHES[@]} - 1; i >= 0; i--)); do
-            git -C "$MESA_SRC" apply -R "${PATCHES[i]}" 2>/dev/null || true
-        done
-    fi
-    dirty=$(git -C "$MESA_SRC" status --porcelain --untracked-files=no | head -5)
-    [ -z "$dirty" ] || die "$MESA_SRC differs from $MESA_COMMIT by more than the patches in $PATCH_DIR:
-$dirty"
     for patch in ${PATCHES[@]+"${PATCHES[@]}"}; do
         git -C "$MESA_SRC" apply "$patch" || die "$(basename "$patch") does not apply to $MESA_COMMIT"
         log "applied $(basename "$patch")"

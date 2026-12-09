@@ -32,10 +32,10 @@ draw:
 Generated-by: LLM
 ---
 diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
-index f3471e24570..94a6f26c35f 100644
+index 20e26520d49..00bb50dac53 100644
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -4029,6 +4029,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+@@ -4030,6 +4030,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
        screen->have_triangle_fans = (VK_TRUE == screen->info.portability_subset_feats.triangleFans);
     }
  #endif // VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME

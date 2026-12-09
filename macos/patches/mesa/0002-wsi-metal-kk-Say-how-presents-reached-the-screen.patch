@@ -26,18 +26,18 @@ present and a command buffer.
 Generated-by: LLM
 ---
 diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
-index f03dfe89a4d..b5d3906cfa4 100644
+index ad2010507aa..44912c69726 100644
 --- a/src/kosmickrisp/vulkan/kk_queue.c
 +++ b/src/kosmickrisp/vulkan/kk_queue.c
-@@ -20,6 +20,7 @@
- #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+@@ -21,6 +21,7 @@
  
  #include "vk_cmd_queue.h"
+ #include "vk_common_entrypoints.h"
 +#include "wsi_common_metal_layer.h"
  
  struct kk_commit_data {
     struct kk_queue *queue;
-@@ -74,6 +75,31 @@ commit_callback(struct mtl_feedback_data *data)
+@@ -94,6 +95,31 @@ commit_callback(struct mtl_feedback_data *data)
     struct kk_device *dev = (struct kk_device *)data->user_data;
     check_device_lost(dev, data);
  
@@ -69,7 +69,7 @@ index f03dfe89a4d..b5d3906cfa4 100644
     mtx_lock(&dev->queue.mutex);
     kk_queue_work_done_locked(&dev->queue);
     mtx_unlock(&dev->queue.mutex);
-@@ -88,6 +114,9 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+@@ -108,6 +134,9 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
  
     check_device_lost(dev, data);
  
@@ -79,7 +79,7 @@ index f03dfe89a4d..b5d3906cfa4 100644
     /* Completion callbacks are called from multiple threads, so we need to
      * ensure the access to queue resources is safe. */
     mtx_lock(&queue->mutex);
-@@ -518,7 +547,18 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+@@ -538,7 +567,18 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
           mtx_lock(&queue->mutex);
           queue->work_in_flight++;
           mtx_unlock(&queue->mutex);
@@ -100,20 +100,20 @@ index f03dfe89a4d..b5d3906cfa4 100644
  
        cmd_buffer->submitted = true;
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index 8d13e0fbadd..b7c281493b1 100644
+index 16332bbdd5b..77b680a1c0c 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -9,6 +9,9 @@
- #include "vk_util.h"
+@@ -10,6 +10,9 @@
  
  #include "util/cnd_monotonic.h"
+ #include "util/log.h"
 +#include "util/os_misc.h"
 +#include "util/simple_mtx.h"
 +#include "util/u_process.h"
  #include "util/os_time.h"
  #include "util/timespec.h"
  #include "util/u_vector.h"
-@@ -340,6 +343,243 @@ struct wsi_metal_image {
+@@ -341,6 +344,243 @@ struct wsi_metal_image {
     CAMetalDrawable *drawable;
  };
  
@@ -357,7 +357,7 @@ index 8d13e0fbadd..b7c281493b1 100644
  /* The presents of a layer whose presented handler has not run yet. While a
   * window is covered by another application's window, the compositor can
   * hold its presents without running their handlers until it is uncovered,
-@@ -940,6 +1180,10 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+@@ -941,6 +1181,10 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
     }
     mtx_unlock(&present_info->mutex);
  
@@ -368,7 +368,7 @@ index 8d13e0fbadd..b7c281493b1 100644
     if (result != VK_SUCCESS)
        return result;
  
-@@ -1073,6 +1317,9 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+@@ -1074,6 +1318,9 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
                                  uint64_t present_id, bool paced,
                                  double presented_time, bool held)
  {
@@ -378,7 +378,7 @@ index 8d13e0fbadd..b7c281493b1 100644
     if (presented_time > 0.0 && !p_atomic_read(&present_info->shown_once))
        p_atomic_set(&present_info->shown_once, 1);
  
-@@ -1164,6 +1411,24 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -1165,6 +1412,24 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
     if (!wsi_chain->present_wait_enabled)
        present_id = 0;
  
@@ -403,9 +403,9 @@ index 8d13e0fbadd..b7c281493b1 100644
     if (image->drawable) {
        /* Every present gets a handler: it says whether the present was shown,
         * and a window whose handlers stop coming shows nothing. */
-@@ -1348,6 +1613,14 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
-    struct wsi_metal_swapchain *chain =
-       (struct wsi_metal_swapchain *)wsi_chain;
+@@ -1401,6 +1666,14 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ 
+    wsi_metal_swapchain_wait_for_presents(chain);
  
 +   if (wsi_metal_stats_enabled()) {
 +      wsi_metal_stats_note_swapchain(false);
@@ -418,7 +418,7 @@ index 8d13e0fbadd..b7c281493b1 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
        struct wsi_metal_image *image = &chain->images[i];
        if (image->drawable) {
-@@ -1520,6 +1793,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -1573,6 +1846,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     if (is_sw_driver)
        chain->blit_context = wsi_create_metal_layer_blit_context();
  
@@ -465,7 +465,7 @@ diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common
 index fe7cafb4999..d6ad41c5db6 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
-@@ -387,11 +387,23 @@
+@@ -387,11 +387,23 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
  {
     CAMetalLayer *layer = [(CAMetalLayer *)metal_layer retain];
     dispatch_async((dispatch_queue_t)queue, ^{
@@ -490,7 +490,7 @@ index fe7cafb4999..d6ad41c5db6 100644
  /* What a presented handler block captures. Metal may release a handler
   * block without calling it, and then nothing else would tell the swapchain
   * that the present is over, so the object calls the handler when it is
-@@ -440,7 +452,11 @@ - (void)dealloc
+@@ -440,7 +452,11 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
        token->data = data;
        token->present_id = present_id;
        token->paced = paced;

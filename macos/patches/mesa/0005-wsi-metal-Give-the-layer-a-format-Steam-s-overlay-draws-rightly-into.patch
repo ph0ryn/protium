@@ -26,10 +26,10 @@ Without the library nothing changes.
 Generated-by: LLM
 ---
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index b7c281493b1..199f5b72091 100644
+index 77b680a1c0c..fb4cc087a1c 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -1597,6 +1597,10 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+@@ -1598,6 +1598,10 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
     /* We perform blit through rendering */
     VkImageCreateInfo blit_create = chain->image_info.create;
     blit_create.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -40,7 +40,7 @@ index b7c281493b1..199f5b72091 100644
  
     result = wsi->CreateImage(chain->device, &blit_create,
                               &chain->alloc, &image->blit.image);
-@@ -1684,7 +1688,11 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -1737,7 +1741,11 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
  
     VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
        pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
@@ -78,7 +78,7 @@ diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common
 index f15481d6898..4325b84deb8 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
-@@ -565,6 +565,15 @@ - (void)dealloc
+@@ -565,6 +565,15 @@ wsi_metal_layer_overlay_loaded(void)
     return state;
  }
  
