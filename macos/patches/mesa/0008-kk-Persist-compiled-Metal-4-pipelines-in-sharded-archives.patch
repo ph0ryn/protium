@@ -2,29 +2,32 @@ LOCAL TO THIS PORT, NOT FOR MESA. Written with an AI assistant (Mesa's AGENTS.md
 trailer below); never sent upstream.
 
 From: Protium
-Subject: [PATCH] kk: Persist compiled Metal 4 pipelines in sharded MTL4Archive files
+Subject: [PATCH] kk: Persist compiled Metal 4 libraries and pipelines in LRU caches
 
-macOS's automatic MTLCompilerFSCache caps functions.data and libraries.data at
-1 GiB each, which causes large UE5 DX12 titles to thrash the cache on every
-startup and recompile for tens of minutes.
+macOS's automatic MTLCompilerFSCache caps both libraries.data (Stage 1: MSL->AIR)
+and functions.data (Stage 2: AIR->GPU pipeline) at 1 GiB each, which causes large
+UE5 DX12 titles to thrash the OS cache on every startup and recompile for tens of
+minutes.
 
-Attach a thread-safe sharded MTL4Archive cache to MTL4Compiler in mtl_compiler.m:
-- Load existing per-app .mtlarc shards on compiler creation and serve hits directly
-  from MTL4Archive without invoking MTLCompilerService.
-- Capture misses via MTL4PipelineDataSetSerializer (CaptureBinaries) and rotate/flush
-  atomically to new .mtlarc shards every 256 pipelines and on exit.
-- Enforce a total LRU disk budget (default 10 GiB, KK_PIPELINE_CACHE_MAX_MB to override)
-  based on shard mtime updated on first hit per session, evicting other apps' oldest
-  shards first while protecting shards used/created in the active session, and automatically
-  removing stale OS/GPU environment directories.
+Attach a thread-safe persistent cache to MTL4Compiler in mtl_compiler.m:
+- Stage 1 (MTLLibrary): SHA-256 keyed in-memory cache (1024 entries) + on-disk
+  .metallib cache via serializeToURL:error: and newLibraryWithURL:error:, avoiding
+  MTLCompilerService entirely on cache hits.
+- Stage 2 (MTL4Archive): Load existing per-app .mtlarc shards on compiler creation
+  and serve pipeline hits directly from MTL4Archive. Capture misses via
+  MTL4PipelineDataSetSerializer (CaptureBinaries) and flush atomically every 256
+  pipelines and on exit.
+- Enforce a combined 10 GiB default LRU disk budget (KK_PIPELINE_CACHE_MAX_MB)
+  across .mtlarc and .metallib files, prioritizing other apps' oldest entries while
+  protecting active-session files, and automatically removing stale OS/GPU cache dirs.
 
 Generated-by: LLM
 ---
 diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
-index 9d5aca0..724551c 100644
+index 9d5aca0..7111688 100644
 --- a/src/kosmickrisp/bridge/mtl_compiler.m
 +++ b/src/kosmickrisp/bridge/mtl_compiler.m
-@@ -7,18 +7,644 @@
+@@ -7,18 +7,772 @@
  #include "mtl_compiler.h"
  #include "mtl_format.h"
  
@@ -36,6 +39,7 @@ index 9d5aca0..724551c 100644
  #include <Metal/MTL4RenderPipeline.h>
  #include <Metal/MTLDevice.h>
  
++#include <CommonCrypto/CommonDigest.h>
  #include <limits.h>
 +#include <objc/runtime.h>
 +#include <pthread.h>
@@ -59,6 +63,11 @@ index 9d5aca0..724551c 100644
 + */
 +#define KK_ARCHIVE_SHARD_THRESHOLD 256
 +#define KK_ARCHIVE_DEFAULT_MAX_MB  10240ULL
++#define KK_LIB_MEM_CACHE_LIMIT     1024
++
++@protocol KKMTLLibrarySerialize <MTLLibrary>
++- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
++@end
 +
 +static char kKKArchiveCacheKey;
 +static pthread_mutex_t g_caches_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -215,7 +224,7 @@ index 9d5aca0..724551c 100644
 +   uint64_t total = 0;
 +   NSString *rel = nil;
 +   while ((rel = [it nextObject]) != nil) {
-+      if (![rel hasSuffix:@".mtlarc"])
++      if (![rel hasSuffix:@".mtlarc"] && ![rel hasSuffix:@".metallib"])
 +         continue;
 +      NSString *full = [scanRoot stringByAppendingPathComponent:rel];
 +      struct stat st;
@@ -311,11 +320,14 @@ index 9d5aca0..724551c 100644
 +@interface KKArchiveCache : NSObject {
 +@public
 +   pthread_mutex_t _lock;
++   pthread_mutex_t _libLock;
 +   id<MTLDevice> _device;
 +   NSString *_cacheRoot;
 +   NSString *_envDir;
 +   NSString *_cacheDir;
++   NSString *_libsDir;
 +   NSMutableArray<KKArchiveShard *> *_archives;
++   NSMutableDictionary<NSString *, id<MTLLibrary>> *_libMemCache;
 +   id<MTL4Compiler> _activeCompiler;
 +   id<MTL4PipelineDataSetSerializer> _activeSerializer;
 +   uint64_t _maxBytes;
@@ -324,12 +336,21 @@ index 9d5aca0..724551c 100644
 +   uint32_t _shardSeq;
 +   uint64_t _hits;
 +   uint64_t _misses;
++   uint64_t _libMemHits;
++   uint64_t _libDiskHits;
++   uint64_t _libMisses;
 +   BOOL _flushing;
 +}
 +- (instancetype)initWithDevice:(id<MTLDevice>)device
 +                          root:(NSString *)root
 +                        envDir:(NSString *)envDir
 +                           dir:(NSString *)dir;
++- (id<MTLLibrary>)newLibraryWithCompiler:(id<MTL4Compiler>)comp
++                                     src:(const char *)src
++                              mslVersion:(enum mtl_language_version)msl_version
++                                mathMode:(enum mtl_math_mode)math_mode
++                               mathFpFns:(enum mtl_math_floating_point_functions)math_fp_fns
++                                   error:(NSError **)error;
 +- (id<MTLComputePipelineState>)newComputePipelineWithDescriptor:(MTL4ComputePipelineDescriptor *)desc
 +                                                          error:(NSError **)error;
 +- (id<MTLRenderPipelineState>)newRenderPipelineWithDescriptor:(MTL4RenderPipelineDescriptor *)desc
@@ -391,21 +412,27 @@ index 9d5aca0..724551c 100644
 +      return nil;
 +
 +   pthread_mutex_init(&_lock, NULL);
++   pthread_mutex_init(&_libLock, NULL);
 +   _device = [device retain];
 +   _cacheRoot = [root copy];
 +   _envDir = [envDir copy];
 +   _cacheDir = [dir copy];
++   _libsDir = [[dir stringByAppendingPathComponent:@"libs"] copy];
 +   _archives = [[NSMutableArray alloc] init];
++   _libMemCache = [[NSMutableDictionary alloc] initWithCapacity:KK_LIB_MEM_CACHE_LIMIT];
 +   _maxBytes = kk_archive_max_bytes();
 +   _sessionStart = time(NULL);
 +   _pendingCount = 0;
 +   _shardSeq = 0;
 +   _hits = 0;
 +   _misses = 0;
++   _libMemHits = 0;
++   _libDiskHits = 0;
++   _libMisses = 0;
 +   _flushing = NO;
 +
 +   NSFileManager *fm = [NSFileManager defaultManager];
-+   [fm createDirectoryAtPath:_cacheDir
++   [fm createDirectoryAtPath:_libsDir
 +       withIntermediateDirectories:YES
 +                        attributes:nil
 +                             error:nil];
@@ -502,10 +529,111 @@ index 9d5aca0..724551c 100644
 +
 +   kk_prune_lru_budget(_envDir ?: _cacheDir, _cacheDir, _sessionStart, _maxBytes);
 +
-+   fprintf(stderr, "KosmicKrisp: flushed pipeline shard %s (hits=%llu misses=%llu)\n",
++   fprintf(stderr, "KosmicKrisp: flushed pipeline shard %s (pso hits=%llu misses=%llu, lib mem=%llu disk=%llu miss=%llu)\n",
 +           [finalPath UTF8String],
 +           (unsigned long long)_hits,
-+           (unsigned long long)_misses);
++           (unsigned long long)_misses,
++           (unsigned long long)_libMemHits,
++           (unsigned long long)_libDiskHits,
++           (unsigned long long)_libMisses);
++}
++
++- (id<MTLLibrary>)newLibraryWithCompiler:(id<MTL4Compiler>)comp
++                                     src:(const char *)src
++                              mslVersion:(enum mtl_language_version)msl_version
++                                mathMode:(enum mtl_math_mode)math_mode
++                               mathFpFns:(enum mtl_math_floating_point_functions)math_fp_fns
++                                   error:(NSError **)error
++{
++   size_t srcLen = strlen(src);
++   uint32_t hdr[3] = { (uint32_t)msl_version, (uint32_t)math_mode, (uint32_t)math_fp_fns };
++   unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++   CC_SHA256_CTX ctx;
++   CC_SHA256_Init(&ctx);
++   CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
++   CC_SHA256_Update(&ctx, src, (CC_LONG)srcLen);
++   CC_SHA256_Final(digest, &ctx);
++
++   static const char hex[] = "0123456789abcdef";
++   char keyBuf[CC_SHA256_DIGEST_LENGTH * 2 + 1];
++   for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
++      keyBuf[i * 2] = hex[digest[i] >> 4];
++      keyBuf[i * 2 + 1] = hex[digest[i] & 0xf];
++   }
++   keyBuf[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
++
++   NSString *key = [NSString stringWithUTF8String:keyBuf];
++
++   pthread_mutex_lock(&_libLock);
++   id<MTLLibrary> memHit = [_libMemCache objectForKey:key];
++   if (memHit) {
++      [memHit retain];
++      _libMemHits++;
++      pthread_mutex_unlock(&_libLock);
++      return memHit;
++   }
++   pthread_mutex_unlock(&_libLock);
++
++   char subBuf[3] = { keyBuf[0], keyBuf[1], '\0' };
++   NSString *subDir = [_libsDir stringByAppendingPathComponent:
++                       [NSString stringWithUTF8String:subBuf]];
++   NSString *libPath = [subDir stringByAppendingPathComponent:
++                        [key stringByAppendingString:@".metallib"]];
++
++   struct stat st;
++   if (stat([libPath UTF8String], &st) == 0 && S_ISREG(st.st_mode)) {
++      NSURL *url = [NSURL fileURLWithPath:libPath];
++      id<MTLLibrary> diskHit = [_device newLibraryWithURL:url error:nil];
++      if (diskHit) {
++         utimes([libPath UTF8String], NULL);
++         pthread_mutex_lock(&_libLock);
++         if (_libMemCache.count >= KK_LIB_MEM_CACHE_LIMIT)
++            [_libMemCache removeAllObjects];
++         [_libMemCache setObject:diskHit forKey:key];
++         _libDiskHits++;
++         pthread_mutex_unlock(&_libLock);
++         return diskHit;
++      }
++      unlink([libPath UTF8String]);
++   }
++
++   NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
++   MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
++   opts.languageVersion = (MTLLanguageVersion)msl_version;
++   opts.mathMode = (MTLMathMode)math_mode;
++   opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
++
++   MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
++   desc.source = ns_src;
++   desc.options = opts;
++
++   id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:error];
++   if (!lib)
++      return nil;
++
++   if ([lib respondsToSelector:@selector(serializeToURL:error:)]) {
++      mkdir([subDir UTF8String], 0755);
++      static _Atomic uint32_t tmpSeq;
++      uint32_t seq = atomic_fetch_add(&tmpSeq, 1);
++      NSString *tmpPath = [subDir stringByAppendingPathComponent:
++                           [NSString stringWithFormat:@"%@.%d.%u.tmp", key, getpid(), seq]];
++      NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
++      if ([(id<KKMTLLibrarySerialize>)lib serializeToURL:tmpURL error:nil]) {
++         if (rename([tmpPath UTF8String], [libPath UTF8String]) != 0)
++            unlink([tmpPath UTF8String]);
++      } else {
++         unlink([tmpPath UTF8String]);
++      }
++   }
++
++   pthread_mutex_lock(&_libLock);
++   if (_libMemCache.count >= KK_LIB_MEM_CACHE_LIMIT)
++      [_libMemCache removeAllObjects];
++   [_libMemCache setObject:lib forKey:key];
++   _libMisses++;
++   pthread_mutex_unlock(&_libLock);
++
++   return lib;
 +}
 +
 +- (void)maybeRotateAndFlush
@@ -656,10 +784,13 @@ index 9d5aca0..724551c 100644
 +   [_activeCompiler release];
 +   [_activeSerializer release];
 +   [_archives release];
++   [_libMemCache release];
++   [_libsDir release];
 +   [_cacheDir release];
 +   [_envDir release];
 +   [_cacheRoot release];
 +   [_device release];
++   pthread_mutex_destroy(&_libLock);
 +   pthread_mutex_destroy(&_lock);
 +   [super dealloc];
 +}
@@ -669,7 +800,7 @@ index 9d5aca0..724551c 100644
  /* Compiler */
  mtl_compiler *
  mtl_new_compiler(mtl_device *device)
-@@ -33,6 +659,20 @@ mtl_new_compiler(mtl_device *device)
+@@ -33,6 +787,20 @@ mtl_new_compiler(mtl_device *device)
  
        if (compiler == nil) {
           fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
@@ -690,7 +821,48 @@ index 9d5aca0..724551c 100644
        }
  
        return compiler;
-@@ -110,9 +750,12 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+@@ -48,19 +816,30 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+-      NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
++      NSError *error = nil;
++      KKArchiveCache *cache = objc_getAssociatedObject(comp, &kKKArchiveCacheKey);
++      id<MTLLibrary> lib = nil;
++      if (cache) {
++         lib = [cache newLibraryWithCompiler:comp
++                                         src:src
++                                  mslVersion:msl_version
++                                    mathMode:math_mode
++                                   mathFpFns:math_fp_fns
++                                       error:&error];
++      } else {
++         NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
+ 
+-      MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
+-      opts.languageVersion = (MTLLanguageVersion)msl_version;
+-      opts.mathMode = (MTLMathMode)math_mode;
+-      opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
++         MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
++         opts.languageVersion = (MTLLanguageVersion)msl_version;
++         opts.mathMode = (MTLMathMode)math_mode;
++         opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+ 
+-      MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+-      desc.source = ns_src;
+-      desc.options = opts;
++         MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
++         desc.source = ns_src;
++         desc.options = opts;
+ 
+-      NSError *error;
+-      id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++         lib = [comp newLibraryWithDescriptor:desc error:&error];
++      }
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
+@@ -110,9 +889,12 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
        desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
        desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
  
@@ -706,7 +878,7 @@ index 9d5aca0..724551c 100644
  
        if (pipeline == nil) {
           fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
-@@ -268,8 +911,11 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+@@ -268,8 +1050,11 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
        MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
  
        NSError *error = nil;
