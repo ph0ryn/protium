@@ -495,6 +495,12 @@ while :; do
         continue
     fi
     wait "$wine_pid"; status=$?
+    # wine can be gone before the log of the program that could not map its image was read
+    if [ "$attempt" -lt 3 ] &&
+       tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module'; then
+        log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+        continue
+    fi
     break
 done
 exit $status
