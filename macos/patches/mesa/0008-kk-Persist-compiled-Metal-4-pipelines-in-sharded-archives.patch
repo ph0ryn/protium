@@ -1,0 +1,722 @@
+LOCAL TO THIS PORT, NOT FOR MESA. Written with an AI assistant (Mesa's AGENTS.md asks for the
+trailer below); never sent upstream.
+
+From: Protium
+Subject: [PATCH] kk: Persist compiled Metal 4 pipelines in sharded MTL4Archive files
+
+macOS's automatic MTLCompilerFSCache caps functions.data and libraries.data at
+1 GiB each, which causes large UE5 DX12 titles to thrash the cache on every
+startup and recompile for tens of minutes.
+
+Attach a thread-safe sharded MTL4Archive cache to MTL4Compiler in mtl_compiler.m:
+- Load existing per-app .mtlarc shards on compiler creation and serve hits directly
+  from MTL4Archive without invoking MTLCompilerService.
+- Capture misses via MTL4PipelineDataSetSerializer (CaptureBinaries) and rotate/flush
+  atomically to new .mtlarc shards every 256 pipelines and on exit.
+- Enforce a total LRU disk budget (default 10 GiB, KK_PIPELINE_CACHE_MAX_MB to override)
+  based on shard mtime updated on first hit per session, evicting other apps' oldest
+  shards first while protecting shards used/created in the active session, and automatically
+  removing stale OS/GPU environment directories.
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 9d5aca0..724551c 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -7,18 +7,644 @@
+ #include "mtl_compiler.h"
+ #include "mtl_format.h"
+ 
++#include <Metal/MTL4Archive.h>
+ #include <Metal/MTL4ComputePipeline.h>
+ #include <Metal/MTL4LibraryDescriptor.h>
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
++#include <Metal/MTL4PipelineDataSetSerializer.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
+ 
+ #include <limits.h>
++#include <objc/runtime.h>
++#include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <sys/time.h>
++#include <time.h>
+ #include <unistd.h>
+ 
++/* Sharded persistent MTL4Archive cache.
++ *
++ * macOS's built-in MTLCompilerFSCache caps functions.data and libraries.data
++ * at 1 GiB each, causing endless cache thrashing on large UE5 DX12 titles.
++ * Capturing compiled pipelines via MTL4PipelineDataSetSerializer and flushing
++ * them to per-app sharded MTL4Archive files bypasses that 1 GiB ceiling,
++ * while a total-size LRU budget (default 10 GiB, configurable via
++ * KK_PIPELINE_CACHE_MAX_MB) keeps disk usage bounded across apps.
++ */
++#define KK_ARCHIVE_SHARD_THRESHOLD 256
++#define KK_ARCHIVE_DEFAULT_MAX_MB  10240ULL
++
++static char kKKArchiveCacheKey;
++static pthread_mutex_t g_caches_lock = PTHREAD_MUTEX_INITIALIZER;
++static NSMutableArray *g_active_caches = nil;
++static BOOL g_atexit_registered = NO;
++
++static NSString *
++kk_sanitize_component(NSString *raw)
++{
++   NSMutableString *out = [NSMutableString stringWithCapacity:raw.length];
++   for (NSUInteger i = 0; i < raw.length; i++) {
++      unichar c = [raw characterAtIndex:i];
++      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
++         [out appendFormat:@"%C", c];
++      } else {
++         [out appendString:@"_"];
++      }
++   }
++   return out.length > 0 ? out : @"unknown";
++}
++
++static NSString *
++kk_env_tag(id<MTLDevice> dev)
++{
++   NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
++   char build[64] = "unknown";
++   size_t len = sizeof(build);
++   if (sysctlbyname("kern.osversion", build, &len, NULL, 0) != 0 || build[0] == '\0')
++      snprintf(build, sizeof(build), "unknown");
++
++   NSString *gpu = kk_sanitize_component(dev.name ?: @"gpu");
++   NSString *bld = kk_sanitize_component([NSString stringWithUTF8String:build]);
++   return [NSString stringWithFormat:@"macOS%ld.%ld.%ld_%@_%@",
++                                     (long)v.majorVersion, (long)v.minorVersion,
++                                     (long)v.patchVersion, bld, gpu];
++}
++
++static uint64_t
++kk_archive_max_bytes(void)
++{
++   const char *env = getenv("KK_PIPELINE_CACHE_MAX_MB");
++   if (env && env[0] != '\0') {
++      char *end = NULL;
++      unsigned long long mb = strtoull(env, &end, 10);
++      if (end != env)
++         return (uint64_t)mb * 1024ULL * 1024ULL;
++   }
++   return KK_ARCHIVE_DEFAULT_MAX_MB * 1024ULL * 1024ULL;
++}
++
++static BOOL
++kk_resolve_archive_paths(id<MTLDevice> dev,
++                         NSString **outRoot,
++                         NSString **outEnvDir,
++                         NSString **outAppDir)
++{
++   const char *disable = getenv("KK_PIPELINE_CACHE_DISABLE");
++   if (disable && strcmp(disable, "1") == 0)
++      return NO;
++
++   const char *override_dir = getenv("KK_PIPELINE_ARCHIVE_DIR");
++   if (override_dir && override_dir[0] != '\0') {
++      NSString *dir = [NSString stringWithUTF8String:override_dir];
++      *outRoot = nil;
++      *outEnvDir = nil;
++      *outAppDir = dir;
++      return YES;
++   }
++
++   const char *home = getenv("HOME");
++   if (!home || home[0] == '\0')
++      return NO;
++
++   NSString *root = [NSString stringWithFormat:@"%s/Library/Caches/Protium/kk-archives", home];
++   NSString *envDir = [root stringByAppendingPathComponent:kk_env_tag(dev)];
++
++   NSString *app_key = nil;
++   const char *steam_app = getenv("SteamAppId");
++   if (steam_app && steam_app[0] != '\0') {
++      app_key = [NSString stringWithFormat:@"app_%s", steam_app];
++   } else {
++      const char *prog = getprogname();
++      app_key = kk_sanitize_component(
++         prog ? [NSString stringWithUTF8String:prog] : @"process");
++   }
++
++   *outRoot = root;
++   *outEnvDir = envDir;
++   *outAppDir = [envDir stringByAppendingPathComponent:app_key];
++   return YES;
++}
++
++static void
++kk_cleanup_stale_env_dirs(NSString *cacheRoot, NSString *currentEnvDir)
++{
++   if (!cacheRoot || !currentEnvDir)
++      return;
++
++   NSFileManager *fm = [NSFileManager defaultManager];
++   NSString *keepName = [currentEnvDir lastPathComponent];
++   NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:cacheRoot error:nil];
++   for (NSString *name in entries) {
++      if ([name isEqualToString:keepName])
++         continue;
++      NSString *stalePath = [cacheRoot stringByAppendingPathComponent:name];
++      if ([fm removeItemAtPath:stalePath error:nil]) {
++         fprintf(stderr, "KosmicKrisp: removed stale cache dir %s\n", [stalePath UTF8String]);
++      }
++   }
++}
++
++typedef struct {
++   char *path;
++   uint64_t size;
++   time_t mtime;
++   int is_current_app;
++} kk_shard_entry;
++
++static int
++kk_shard_entry_cmp(const void *a, const void *b)
++{
++   const kk_shard_entry *ea = (const kk_shard_entry *)a;
++   const kk_shard_entry *eb = (const kk_shard_entry *)b;
++   /* Evict other apps' shards before the currently running app's shards. */
++   if (ea->is_current_app != eb->is_current_app)
++      return ea->is_current_app - eb->is_current_app;
++   if (ea->mtime < eb->mtime)
++      return -1;
++   if (ea->mtime > eb->mtime)
++      return 1;
++   return 0;
++}
++
++static void
++kk_prune_lru_budget(NSString *scanRoot,
++                    NSString *currentAppDir,
++                    time_t protectSince,
++                    uint64_t maxBytes)
++{
++   if (!scanRoot || maxBytes == 0)
++      return;
++
++   NSFileManager *fm = [NSFileManager defaultManager];
++   NSDirectoryEnumerator *it = [fm enumeratorAtPath:scanRoot];
++   if (!it)
++      return;
++
++   size_t cap = 64, count = 0;
++   kk_shard_entry *list = (kk_shard_entry *)malloc(cap * sizeof(kk_shard_entry));
++   if (!list)
++      return;
++
++   uint64_t total = 0;
++   NSString *rel = nil;
++   while ((rel = [it nextObject]) != nil) {
++      if (![rel hasSuffix:@".mtlarc"])
++         continue;
++      NSString *full = [scanRoot stringByAppendingPathComponent:rel];
++      struct stat st;
++      if (stat([full UTF8String], &st) != 0 || !S_ISREG(st.st_mode))
++         continue;
++
++      if (count == cap) {
++         cap *= 2;
++         kk_shard_entry *grown = (kk_shard_entry *)realloc(list, cap * sizeof(kk_shard_entry));
++         if (!grown)
++            break;
++         list = grown;
++      }
++
++      list[count].path = strdup([full UTF8String]);
++      list[count].size = (uint64_t)st.st_size;
++      list[count].mtime = st.st_mtime;
++      list[count].is_current_app =
++         (currentAppDir && [full hasPrefix:currentAppDir]) ? 1 : 0;
++      total += (uint64_t)st.st_size;
++      count++;
++   }
++
++   if (total > maxBytes && count > 0) {
++      qsort(list, count, sizeof(kk_shard_entry), kk_shard_entry_cmp);
++      uint64_t freed = 0;
++      size_t removed = 0;
++      for (size_t i = 0; i < count && total > maxBytes; i++) {
++         /* Never evict shards created or touched during the current session. */
++         if (list[i].is_current_app && list[i].mtime >= protectSince)
++            continue;
++         if (list[i].path && unlink(list[i].path) == 0) {
++            total = (total > list[i].size) ? (total - list[i].size) : 0;
++            freed += list[i].size;
++            removed++;
++         }
++      }
++      if (removed > 0) {
++         fprintf(stderr,
++                 "KosmicKrisp: pruned %zu old pipeline shards (freed %.1f MiB, remaining %.1f MiB / %.1f MiB)\n",
++                 removed, (double)freed / (1024.0 * 1024.0),
++                 (double)total / (1024.0 * 1024.0),
++                 (double)maxBytes / (1024.0 * 1024.0));
++      }
++   }
++
++   for (size_t i = 0; i < count; i++)
++      free(list[i].path);
++   free(list);
++}
++
++@interface KKArchiveShard : NSObject {
++@public
++   id<MTL4Archive> _archive;
++   NSString *_path;
++   _Atomic bool _touched;
++}
++- (instancetype)initWithArchive:(id<MTL4Archive>)archive path:(NSString *)path;
++- (void)markUsed;
++@end
++
++@implementation KKArchiveShard
++
++- (instancetype)initWithArchive:(id<MTL4Archive>)archive path:(NSString *)path
++{
++   self = [super init];
++   if (!self)
++      return nil;
++   _archive = [archive retain];
++   _path = [path copy];
++   atomic_init(&_touched, false);
++   return self;
++}
++
++- (void)markUsed
++{
++   bool expected = false;
++   if (atomic_compare_exchange_strong(&_touched, &expected, true)) {
++      if (_path)
++         utimes([_path UTF8String], NULL);
++   }
++}
++
++- (void)dealloc
++{
++   [_archive release];
++   [_path release];
++   [super dealloc];
++}
++
++@end
++
++@interface KKArchiveCache : NSObject {
++@public
++   pthread_mutex_t _lock;
++   id<MTLDevice> _device;
++   NSString *_cacheRoot;
++   NSString *_envDir;
++   NSString *_cacheDir;
++   NSMutableArray<KKArchiveShard *> *_archives;
++   id<MTL4Compiler> _activeCompiler;
++   id<MTL4PipelineDataSetSerializer> _activeSerializer;
++   uint64_t _maxBytes;
++   time_t _sessionStart;
++   uint32_t _pendingCount;
++   uint32_t _shardSeq;
++   uint64_t _hits;
++   uint64_t _misses;
++   BOOL _flushing;
++}
++- (instancetype)initWithDevice:(id<MTLDevice>)device
++                          root:(NSString *)root
++                        envDir:(NSString *)envDir
++                           dir:(NSString *)dir;
++- (id<MTLComputePipelineState>)newComputePipelineWithDescriptor:(MTL4ComputePipelineDescriptor *)desc
++                                                          error:(NSError **)error;
++- (id<MTLRenderPipelineState>)newRenderPipelineWithDescriptor:(MTL4RenderPipelineDescriptor *)desc
++                                                        error:(NSError **)error;
++- (void)flushRemaining;
++@end
++
++static void
++kk_flush_all_caches_atexit(void)
++{
++   @autoreleasepool {
++      pthread_mutex_lock(&g_caches_lock);
++      NSArray *snapshot = g_active_caches ? [g_active_caches copy] : nil;
++      pthread_mutex_unlock(&g_caches_lock);
++
++      for (NSValue *val in snapshot) {
++         KKArchiveCache *cache = (KKArchiveCache *)[val pointerValue];
++         if (cache)
++            [cache flushRemaining];
++      }
++      [snapshot release];
++   }
++}
++
++@implementation KKArchiveCache
++
++- (BOOL)createSerializerAndCompiler:(id<MTL4PipelineDataSetSerializer> *)outSer
++                           compiler:(id<MTL4Compiler> *)outComp
++{
++   MTL4PipelineDataSetSerializerDescriptor *sdesc =
++      [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
++   sdesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
++   id<MTL4PipelineDataSetSerializer> ser =
++      [_device newPipelineDataSetSerializerWithDescriptor:sdesc];
++   if (!ser)
++      return NO;
++
++   MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor new] autorelease];
++   cdesc.pipelineDataSetSerializer = ser;
++   NSError *err = nil;
++   id<MTL4Compiler> comp = [_device newCompilerWithDescriptor:cdesc error:&err];
++   if (!comp) {
++      [ser release];
++      return NO;
++   }
++
++   *outSer = ser;
++   *outComp = comp;
++   return YES;
++}
++
++- (instancetype)initWithDevice:(id<MTLDevice>)device
++                          root:(NSString *)root
++                        envDir:(NSString *)envDir
++                           dir:(NSString *)dir
++{
++   self = [super init];
++   if (!self)
++      return nil;
++
++   pthread_mutex_init(&_lock, NULL);
++   _device = [device retain];
++   _cacheRoot = [root copy];
++   _envDir = [envDir copy];
++   _cacheDir = [dir copy];
++   _archives = [[NSMutableArray alloc] init];
++   _maxBytes = kk_archive_max_bytes();
++   _sessionStart = time(NULL);
++   _pendingCount = 0;
++   _shardSeq = 0;
++   _hits = 0;
++   _misses = 0;
++   _flushing = NO;
++
++   NSFileManager *fm = [NSFileManager defaultManager];
++   [fm createDirectoryAtPath:_cacheDir
++       withIntermediateDirectories:YES
++                        attributes:nil
++                             error:nil];
++
++   kk_cleanup_stale_env_dirs(_cacheRoot, _envDir);
++   kk_prune_lru_budget(_envDir ?: _cacheDir, _cacheDir, _sessionStart, _maxBytes);
++
++   NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:_cacheDir error:nil];
++   NSArray<NSString *> *sorted = [entries sortedArrayUsingSelector:@selector(compare:)];
++   for (NSString *name in sorted) {
++      if (![name hasSuffix:@".mtlarc"])
++         continue;
++      NSString *fullPath = [_cacheDir stringByAppendingPathComponent:name];
++      NSURL *url = [NSURL fileURLWithPath:fullPath];
++      NSError *err = nil;
++      id<MTL4Archive> arc = [_device newArchiveWithURL:url error:&err];
++      if (arc) {
++         KKArchiveShard *shard = [[KKArchiveShard alloc] initWithArchive:arc path:fullPath];
++         if (shard) {
++            [_archives addObject:shard];
++            [shard release];
++         }
++         [arc release];
++      } else {
++         fprintf(stderr, "KosmicKrisp: skipping invalid archive %s: %s\n",
++                 [fullPath UTF8String],
++                 err ? [err.localizedDescription UTF8String] : "unknown");
++      }
++   }
++
++   if (![self createSerializerAndCompiler:&_activeSerializer compiler:&_activeCompiler]) {
++      [self release];
++      return nil;
++   }
++
++   fprintf(stderr, "KosmicKrisp: pipeline archive cache ready (%lu shards loaded from %s, budget=%llu MiB)\n",
++           (unsigned long)_archives.count, [_cacheDir UTF8String],
++           (unsigned long long)(_maxBytes / (1024ULL * 1024ULL)));
++
++   pthread_mutex_lock(&g_caches_lock);
++   if (!g_active_caches)
++      g_active_caches = [[NSMutableArray alloc] init];
++   [g_active_caches addObject:[NSValue valueWithPointer:self]];
++   if (!g_atexit_registered) {
++      g_atexit_registered = YES;
++      atexit(kk_flush_all_caches_atexit);
++   }
++   pthread_mutex_unlock(&g_caches_lock);
++
++   return self;
++}
++
++- (void)writeShardSerializer:(id<MTL4PipelineDataSetSerializer>)ser
++                         seq:(uint32_t)seq
++                  loadBackIn:(BOOL)loadBack
++{
++   long long ts = (long long)time(NULL);
++   NSString *base = [NSString stringWithFormat:@"shard-%lld-%d-%05u", ts, getpid(), seq];
++   NSString *tmpPath = [_cacheDir stringByAppendingPathComponent:
++                        [base stringByAppendingString:@".tmp"]];
++   NSString *finalPath = [_cacheDir stringByAppendingPathComponent:
++                          [base stringByAppendingString:@".mtlarc"]];
++   NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
++   NSURL *finalURL = [NSURL fileURLWithPath:finalPath];
++
++   NSError *err = nil;
++   BOOL ok = [ser serializeAsArchiveAndFlushToURL:tmpURL error:&err];
++   if (!ok) {
++      fprintf(stderr, "KosmicKrisp: failed to flush pipeline archive %s: %s\n",
++              [tmpPath UTF8String],
++              err ? [err.localizedDescription UTF8String] : "unknown");
++      unlink([tmpPath UTF8String]);
++      return;
++   }
++
++   if (rename([tmpPath UTF8String], [finalPath UTF8String]) != 0) {
++      unlink([tmpPath UTF8String]);
++      return;
++   }
++
++   if (loadBack) {
++      id<MTL4Archive> newArc = [_device newArchiveWithURL:finalURL error:&err];
++      if (newArc) {
++         KKArchiveShard *shard = [[KKArchiveShard alloc] initWithArchive:newArc path:finalPath];
++         if (shard) {
++            pthread_mutex_lock(&_lock);
++            [_archives addObject:shard];
++            pthread_mutex_unlock(&_lock);
++            [shard release];
++         }
++         [newArc release];
++      }
++   }
++
++   kk_prune_lru_budget(_envDir ?: _cacheDir, _cacheDir, _sessionStart, _maxBytes);
++
++   fprintf(stderr, "KosmicKrisp: flushed pipeline shard %s (hits=%llu misses=%llu)\n",
++           [finalPath UTF8String],
++           (unsigned long long)_hits,
++           (unsigned long long)_misses);
++}
++
++- (void)maybeRotateAndFlush
++{
++   id<MTL4PipelineDataSetSerializer> oldSer = nil;
++   id<MTL4Compiler> oldComp = nil;
++   uint32_t seq = 0;
++
++   pthread_mutex_lock(&_lock);
++   _misses++;
++   _pendingCount++;
++   if (_pendingCount >= KK_ARCHIVE_SHARD_THRESHOLD && !_flushing) {
++      id<MTL4PipelineDataSetSerializer> newSer = nil;
++      id<MTL4Compiler> newComp = nil;
++      if ([self createSerializerAndCompiler:&newSer compiler:&newComp]) {
++         oldSer = _activeSerializer;
++         oldComp = _activeCompiler;
++         _activeSerializer = newSer;
++         _activeCompiler = newComp;
++         _pendingCount = 0;
++         seq = ++_shardSeq;
++         _flushing = YES;
++      }
++   }
++   pthread_mutex_unlock(&_lock);
++
++   if (oldSer) {
++      [self writeShardSerializer:oldSer seq:seq loadBackIn:YES];
++      [oldComp release];
++      [oldSer release];
++
++      pthread_mutex_lock(&_lock);
++      _flushing = NO;
++      pthread_mutex_unlock(&_lock);
++   }
++}
++
++- (void)flushRemaining
++{
++   id<MTL4PipelineDataSetSerializer> oldSer = nil;
++   id<MTL4Compiler> oldComp = nil;
++   uint32_t seq = 0;
++
++   pthread_mutex_lock(&_lock);
++   if (_pendingCount > 0 && _activeSerializer) {
++      oldSer = [_activeSerializer retain];
++      oldComp = [_activeCompiler retain];
++      _pendingCount = 0;
++      seq = ++_shardSeq;
++   }
++   pthread_mutex_unlock(&_lock);
++
++   if (oldSer) {
++      [self writeShardSerializer:oldSer seq:seq loadBackIn:NO];
++      [oldComp release];
++      [oldSer release];
++   }
++}
++
++- (id<MTLComputePipelineState>)newComputePipelineWithDescriptor:(MTL4ComputePipelineDescriptor *)desc
++                                                          error:(NSError **)error
++{
++   pthread_mutex_lock(&_lock);
++   NSArray<KKArchiveShard *> *snapshot = [_archives copy];
++   pthread_mutex_unlock(&_lock);
++
++   for (KKArchiveShard *shard in snapshot) {
++      id<MTLComputePipelineState> cached =
++         [shard->_archive newComputePipelineStateWithDescriptor:desc error:nil];
++      if (cached) {
++         [shard markUsed];
++         pthread_mutex_lock(&_lock);
++         _hits++;
++         pthread_mutex_unlock(&_lock);
++         [snapshot release];
++         return cached;
++      }
++   }
++   [snapshot release];
++
++   pthread_mutex_lock(&_lock);
++   id<MTL4Compiler> comp = [_activeCompiler retain];
++   pthread_mutex_unlock(&_lock);
++
++   id<MTLComputePipelineState> pso =
++      [comp newComputePipelineStateWithDescriptor:desc
++                              compilerTaskOptions:nil
++                                            error:error];
++   [comp release];
++
++   if (pso)
++      [self maybeRotateAndFlush];
++
++   return pso;
++}
++
++- (id<MTLRenderPipelineState>)newRenderPipelineWithDescriptor:(MTL4RenderPipelineDescriptor *)desc
++                                                        error:(NSError **)error
++{
++   pthread_mutex_lock(&_lock);
++   NSArray<KKArchiveShard *> *snapshot = [_archives copy];
++   pthread_mutex_unlock(&_lock);
++
++   for (KKArchiveShard *shard in snapshot) {
++      id<MTLRenderPipelineState> cached =
++         [shard->_archive newRenderPipelineStateWithDescriptor:desc error:nil];
++      if (cached) {
++         [shard markUsed];
++         pthread_mutex_lock(&_lock);
++         _hits++;
++         pthread_mutex_unlock(&_lock);
++         [snapshot release];
++         return cached;
++      }
++   }
++   [snapshot release];
++
++   pthread_mutex_lock(&_lock);
++   id<MTL4Compiler> comp = [_activeCompiler retain];
++   pthread_mutex_unlock(&_lock);
++
++   id<MTLRenderPipelineState> pso =
++      [comp newRenderPipelineStateWithDescriptor:desc
++                             compilerTaskOptions:nil
++                                           error:error];
++   [comp release];
++
++   if (pso)
++      [self maybeRotateAndFlush];
++
++   return pso;
++}
++
++- (void)dealloc
++{
++   pthread_mutex_lock(&g_caches_lock);
++   if (g_active_caches) {
++      for (NSInteger i = (NSInteger)g_active_caches.count - 1; i >= 0; i--) {
++         if ([[g_active_caches objectAtIndex:i] pointerValue] == self) {
++            [g_active_caches removeObjectAtIndex:i];
++         }
++      }
++   }
++   pthread_mutex_unlock(&g_caches_lock);
++
++   [self flushRemaining];
++
++   [_activeCompiler release];
++   [_activeSerializer release];
++   [_archives release];
++   [_cacheDir release];
++   [_envDir release];
++   [_cacheRoot release];
++   [_device release];
++   pthread_mutex_destroy(&_lock);
++   [super dealloc];
++}
++
++@end
++
+ /* Compiler */
+ mtl_compiler *
+ mtl_new_compiler(mtl_device *device)
+@@ -33,6 +659,20 @@ mtl_new_compiler(mtl_device *device)
+ 
+       if (compiler == nil) {
+          fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
++         return nil;
++      }
++
++      NSString *cacheRoot = nil, *envDir = nil, *cacheDir = nil;
++      if (kk_resolve_archive_paths(dev, &cacheRoot, &envDir, &cacheDir)) {
++         KKArchiveCache *cache = [[KKArchiveCache alloc] initWithDevice:dev
++                                                                   root:cacheRoot
++                                                                 envDir:envDir
++                                                                    dir:cacheDir];
++         if (cache) {
++            objc_setAssociatedObject(compiler, &kKKArchiveCacheKey, cache,
++                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            [cache release];
++         }
+       }
+ 
+       return compiler;
+@@ -110,9 +750,12 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+       desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+-      NSError *error;
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                   error:&error];
++      NSError *error = nil;
++      KKArchiveCache *cache = objc_getAssociatedObject(comp, &kKKArchiveCacheKey);
++      id<MTLComputePipelineState> pipeline =
++         cache ? [cache newComputePipelineWithDescriptor:desc error:&error]
++               : [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
++                                                       error:&error];
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
+@@ -268,8 +911,11 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                 error:&error];
++      KKArchiveCache *cache = objc_getAssociatedObject(comp, &kKKArchiveCacheKey);
++      id<MTLRenderPipelineState> pipeline =
++         cache ? [cache newRenderPipelineWithDescriptor:desc error:&error]
++               : [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
++                                                      error:&error];
+ 
+       if (pipeline == nil && report_failure) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
