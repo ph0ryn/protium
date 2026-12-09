@@ -491,11 +491,12 @@ while :; do
     if [ -n "$failed" ] && [ "$attempt" -lt 3 ]; then
         log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
         echo ":: $(date '+%Y-%m-%d %H:%M:%S'): starting again after a failed mapping (attempt $((attempt + 1)))" >>"$logfile"
-        kill -TERM "$wine_pid" 2>/dev/null
-        wait "$wine_pid" 2>/dev/null
+        kill -TERM "$wine_pid" 2>/dev/null || true
+        wait "$wine_pid" 2>/dev/null || true
         continue
     fi
-    wait "$wine_pid"; status=$?
+    status=0
+    wait "$wine_pid" || status=$?
     # wine can be gone before the log of the program that could not map its image was read
     if [ "$attempt" -lt 3 ] &&
        tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module'; then
