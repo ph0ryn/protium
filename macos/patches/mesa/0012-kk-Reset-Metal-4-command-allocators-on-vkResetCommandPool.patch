@@ -2,24 +2,25 @@ LOCAL TO THIS PORT, NOT FOR MESA. Written with an AI assistant (Mesa's AGENTS.md
 trailer below); never sent upstream.
 
 From: Protium
-Subject: [PATCH] kk: Reset Metal 4 command allocators on vkResetCommandPool
+Subject: [PATCH] kk: Pool and reset Metal 4 command allocators device-wide
 
 mtl_command_allocator_reset() is implemented in the Metal bridge but never
-called anywhere in KosmicKrisp. On normal per-frame vkResetCommandPool()
-calls (without VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT), cached
-MTL4CommandAllocator instances are reused without ever calling [alloc reset],
-preventing Metal from reclaiming their internal command heaps and causing
-tens of thousands of IOGPUMetalPooledResource allocations (~2 GiB of
-IOAccelerator graphics memory) to accumulate over time.
+called anywhere in KosmicKrisp, and each VkCommandPool keeps its own
+MTL4CommandAllocator indefinitely. On large DX12 titles (UE5 + vkd3d-proton)
+that create 200-286 VkCommandPools, each MTL4CommandAllocator retains 45
+IOGPUMetalResourcePool instances (~7-8 MiB / ~166 GPU regions), consuming
+1.5-2.2 GiB of IOAccelerator graphics memory across 33k-45k regions.
 
-Because Vulkan guarantees no command buffers from the pool are pending when
-vkResetCommandPool() is called, reset all pooled MTL4CommandAllocator
-instances on the non-release path.
+Add a bounded (32 entries) device-wide pool of reset MTL4CommandAllocator
+instances on kk_device. On vkResetCommandPool() (when Vulkan guarantees no
+command buffers from the pool are pending), reset each pooled allocator and
+return it to the device pool (releasing excess allocators) so idle
+VkCommandPools do not retain gigabytes of Metal command heaps.
 
 Generated-by: LLM
 ---
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
-index e2c2fc8..64e86c4 100644
+index e2c2fc8..55a461f 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
 @@ -12,6 +12,7 @@
@@ -30,15 +31,149 @@ index e2c2fc8..64e86c4 100644
  
  #include "vk_common_entrypoints.h"
  
-@@ -200,6 +201,11 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+@@ -94,7 +95,7 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+                                mtl_command_allocator *);
+ 
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+-   return mtl_new_command_allocator(dev->mtl_handle);
++   return kk_device_acquire_cmd_allocator(dev);
+ }
+ 
+ void
+@@ -200,6 +201,13 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
  
     if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
        kk_cmd_pool_release_mtl_objects(pool);
 +   } else {
++      struct kk_device *dev = kk_cmd_pool_device(pool);
 +      util_dynarray_foreach(&pool->metal.free_allocators,
 +                            mtl_command_allocator *, allocator) {
-+         mtl_command_allocator_reset(*allocator);
++         kk_device_release_cmd_allocator(dev, *allocator);
 +      }
++      util_dynarray_clear(&pool->metal.free_allocators);
     }
  
     return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 4042b94..0ef5381 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -117,6 +117,13 @@ struct kk_device {
+       mtl_compute_pipeline_state *fill;
+    } icbs;
+ 
++   /* Device-wide pool of reset MTL4CommandAllocator objects shared across
++    * VkCommandPools so idle pools do not each retain multi-MB Metal pools. */
++   struct {
++      simple_mtx_t lock;
++      struct util_dynarray free;
++   } cmd_allocators;
++
+    /* Track all heaps the user allocated so we can set them all as resident when
+     * recording as required by Metal. */
+    struct kk_residency_set residency_set;
+@@ -176,6 +183,10 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
+                                            mtl_buffer *buffer);
+ void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+                                                 mtl_buffer *buffer);
++
++mtl_command_allocator *kk_device_acquire_cmd_allocator(struct kk_device *dev);
++void kk_device_release_cmd_allocator(struct kk_device *dev,
++                                     mtl_command_allocator *allocator);
+ void kk_device_make_resources_resident(struct kk_device *dev);
+ 
+ /* Required to create a sampler */
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 213e559..3a9d5cc 100644
+--- aa/src/kosmickrisp/vulkan/kk_device.c
++++ bb/src/kosmickrisp/vulkan/kk_device.c
+@@ -20,6 +20,7 @@
+ #include "kk_shader.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_command_buffer.h"
+ #include "kosmickrisp/bridge/mtl_device.h"
+ #include "kosmickrisp/bridge/ns_process_info.h"
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+@@ -330,6 +331,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
+    dev->vk.get_timestamp = kk_get_timestamp;
+    kk_device_init_timestamps(dev);
++   simple_mtx_init(&dev->cmd_allocators.lock, mtx_plain);
++   dev->cmd_allocators.free = UTIL_DYNARRAY_INIT;
+ 
+    /* Create a new Metal pipeline compiler for the device */
+    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
+@@ -437,6 +440,12 @@ fail_vab_memory:
+ fail_compiler:
+    kk_release_compiler(dev);
+ fail_init:
++   util_dynarray_foreach(&dev->cmd_allocators.free, mtl_command_allocator *,
++                         allocator) {
++      mtl_release(*allocator);
++   }
++   util_dynarray_fini(&dev->cmd_allocators.free);
++   simple_mtx_destroy(&dev->cmd_allocators.lock);
+    kk_device_finish_timestamps(dev);
+    vk_device_finish(&dev->vk);
+ fail_alloc:
+@@ -485,6 +494,12 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+     * and indirect command buffers */
+    kk_device_finish_timestamps(dev);
+    kk_device_finish_icbs(dev);
++   util_dynarray_foreach(&dev->cmd_allocators.free, mtl_command_allocator *,
++                         allocator) {
++      mtl_release(*allocator);
++   }
++   util_dynarray_fini(&dev->cmd_allocators.free);
++   simple_mtx_destroy(&dev->cmd_allocators.lock);
+ 
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+@@ -599,3 +614,46 @@ kk_SetDebugUtilsObjectNameEXT(VkDevice device,
+ 
+    return VK_SUCCESS;
+ }
++
++#define KK_DEVICE_CMD_ALLOCATOR_POOL_MAX 32u
++
++mtl_command_allocator *
++kk_device_acquire_cmd_allocator(struct kk_device *dev)
++{
++   mtl_command_allocator *allocator = NULL;
++   simple_mtx_lock(&dev->cmd_allocators.lock);
++   if (util_dynarray_num_elements(&dev->cmd_allocators.free,
++                                  mtl_command_allocator *) > 0u) {
++      allocator = util_dynarray_pop(&dev->cmd_allocators.free,
++                                    mtl_command_allocator *);
++   }
++   simple_mtx_unlock(&dev->cmd_allocators.lock);
++
++   if (allocator != NULL)
++      return allocator;
++
++   return mtl_new_command_allocator(dev->mtl_handle);
++}
++
++void
++kk_device_release_cmd_allocator(struct kk_device *dev,
++                                mtl_command_allocator *allocator)
++{
++   if (allocator == NULL)
++      return;
++
++   mtl_command_allocator_reset(allocator);
++
++   bool keep = false;
++   simple_mtx_lock(&dev->cmd_allocators.lock);
++   if (util_dynarray_num_elements(&dev->cmd_allocators.free,
++                                  mtl_command_allocator *) <
++       KK_DEVICE_CMD_ALLOCATOR_POOL_MAX) {
++      util_dynarray_append(&dev->cmd_allocators.free, allocator);
++      keep = true;
++   }
++   simple_mtx_unlock(&dev->cmd_allocators.lock);
++
++   if (!keep)
++      mtl_release(allocator);
++}
