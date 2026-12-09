@@ -51,8 +51,8 @@
 set -euo pipefail
 
 BUILD_ROOT=${BUILD_ROOT:-$HOME/projects/proton-macos-build}
-MESA_REPO=${MESA_REPO:-https://github.com/athei/mesa}
-MESA_COMMIT=${MESA_COMMIT:-7bbfd48b2e7490a2091716087647d7ddf8f7c408}
+MESA_REPO=${MESA_REPO:-https://github.com/ph0ryn/mesa}
+MESA_COMMIT=${MESA_COMMIT:-a6445be01cf9f8b83a0d4eccc5b4537940593e25}
 MESA_SRC=${MESA_SRC:-$BUILD_ROOT/mesa-src}
 MESA_DIST=${MESA_DIST:-$BUILD_ROOT/mesa-dist}
 PYTHON=${PYTHON:-}
@@ -183,7 +183,7 @@ if [ ! -d "$MESA_SRC/.git" ]; then
     log "cloning $MESA_REPO -> $MESA_SRC"
     git clone -q --filter=blob:none --no-checkout "$MESA_REPO" "$MESA_SRC"
 fi
-git -C "$MESA_SRC" cat-file -e "$MESA_COMMIT^{commit}" 2>/dev/null || git -C "$MESA_SRC" fetch -q origin "$MESA_COMMIT"
+git -C "$MESA_SRC" cat-file -e "$MESA_COMMIT^{commit}" 2>/dev/null || git -C "$MESA_SRC" fetch -q "$MESA_REPO" "$MESA_COMMIT"
 [ "$(git -C "$MESA_SRC" rev-parse HEAD 2>/dev/null)" = "$MESA_COMMIT" ] \
     || git -C "$MESA_SRC" -c advice.detachedHead=false checkout -q --detach "$MESA_COMMIT"
 # A tree that already is the commit with these patches is left alone, so that ninja compiles
