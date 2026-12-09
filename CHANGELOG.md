@@ -15,6 +15,10 @@ written. "Known problems" is a heading of our own, next to Keep a Changelog's.
 - Clicking Stop in Steam could leave a game's process running in the background, keeping Steam
   stuck on "Stopping" and the game in the Dock. Protium now waits briefly for the game to finish
   shutting down and then ends the rest of that game's session.
+- Direct3D 12 games with large shaders (such as Dragon Quest Monsters 4 Demo on Apple M4) could
+  stall for hours during initial shader preparation as macOS's shader compiler repeatedly ran out
+  of memory and restarted. Shader preparation now uses far less memory and finishes several times
+  faster without compiler crashes.
 
 ## [0.7.1] - 2026-12-08
 
