@@ -216,8 +216,11 @@ export SteamAppId=$appid SteamGameId=$appid SteamOverlayGameId=$appid
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
 # Mesa's default 1 GiB disk cache thrashes on large UE5 titles (DQM4 exceeds 1 GiB),
 # causing repeated shader recompiles and multi-GB disk_cache_put queue backlogs
-# that permanently fragment macOS DefaultMallocZone.
-export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-8G}"
+# that permanently fragment macOS DefaultMallocZone. Compression is off in the cache
+# (KK_SHADER_CACHE_BUILD_KEY and MESA_SHADER_CACHE_COMPRESS, set per game), which keeps
+# deflate off the compile and inflate off every start, at about five times the bytes:
+# DQM4's 16 thousand shaders fill ten gigabytes of this.
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-24G}"
 # What the player chose for this game in Protium's window ("macos/steamplay game"), as lines of
 # "export NAME=value", and with them whether a game is told a HiDPI screen's pixels or its points
 # ("macos/steamplay hires"). Wine's Mac driver reads that in every process, and all that run in a
