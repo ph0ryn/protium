@@ -490,6 +490,7 @@ while :; do
     done
     if [ -n "$failed" ] && [ "$attempt" -lt 3 ]; then
         log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+        echo ":: $(date '+%Y-%m-%d %H:%M:%S'): starting again after a failed mapping (attempt $((attempt + 1)))" >>"$logfile"
         kill -TERM "$wine_pid" 2>/dev/null
         wait "$wine_pid" 2>/dev/null
         continue
@@ -499,6 +500,7 @@ while :; do
     if [ "$attempt" -lt 3 ] &&
        tail -c +$((seen + 1)) "$logfile" 2>/dev/null | grep -qa 'failed to create main module'; then
         log "app $appid: the loader could not map the game's image; starting again (attempt $((attempt + 1)))"
+        echo ":: $(date '+%Y-%m-%d %H:%M:%S'): starting again after a failed mapping (attempt $((attempt + 1)))" >>"$logfile"
         continue
     fi
     break
