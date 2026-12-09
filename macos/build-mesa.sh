@@ -26,17 +26,18 @@
 # PATH, so that the driver links system libraries only and nothing that happens to be installed
 # changes what is built.
 #
-# The source is the macos-patched branch of github.com/athei/mesa at a fixed commit, with the
-# patches in macos/patches/mesa applied in the order of their names. They are local to this port
-# and never sent upstream. Mesa wants changes written with AI labelled as such and takes none at
+# The source is the fork branch of github.com/ph0ryn/mesa at a fixed commit: the macos-patched
+# branch of github.com/athei/mesa with the changes of this port on top, as commits. The patches
+# in macos/patches/mesa are the ones of the upstream port that are not upstream yet, applied in
+# the order of their names. Mesa wants changes written with AI labelled as such and takes none at
 # all in some directories (its AGENTS.md): a patch without the exact trailer "Generated-by: LLM",
 # or one that touches such a directory, is refused, and so is a source tree that differs from the
 # commit by more than the patches.
 #
 # Environment overrides:
 #   BUILD_ROOT     (default ~/projects/proton-macos-build)
-#   MESA_REPO      (default https://github.com/athei/mesa)
-#   MESA_COMMIT    (default 7bbfd48b2e7490a2091716087647d7ddf8f7c408, macos-patched on 2026-11-15)
+#   MESA_REPO      (default https://github.com/ph0ryn/mesa)
+#   MESA_COMMIT    (default a6445be01cf9f8b83a0d4eccc5b4537940593e25, the fork branch on 2026-12-09)
 #   MESA_SRC       (default $BUILD_ROOT/mesa-src), cloned when missing
 #   MESA_DIST      (default $BUILD_ROOT/mesa-dist)
 #   MESA_GL        1 builds Zink and Mesa's EGL as well (default 0)
